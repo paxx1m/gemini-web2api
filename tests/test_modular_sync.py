@@ -215,6 +215,123 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(chunks[2]["choices"][0]["delta"], {"content": "lo"})
         self.assertTrue(body.endswith("data: [DONE]\n\n"))
 
+    @mock.patch("gemini_web2api.server.generate_stream")
+    def test_chat_stream_includes_usage_when_requested(self, generate_stream):
+        generate_stream.return_value = iter(["hel", "lo"])
+
+        status, _, body = self.post_json(
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        )
+
+        self.assertEqual(status, 200)
+        chunks = [
+            json.loads(line[len("data: "):])
+            for line in body.splitlines()
+            if line.startswith("data: {")
+        ]
+        usage_chunk = chunks[-1]
+        self.assertEqual(usage_chunk["choices"], [])
+        self.assertIn("usage", usage_chunk)
+        self.assertGreater(usage_chunk["usage"]["completion_tokens"], 0)
+        self.assertEqual(
+            usage_chunk["usage"]["total_tokens"],
+            usage_chunk["usage"]["prompt_tokens"] + usage_chunk["usage"]["completion_tokens"],
+        )
+
+    @mock.patch("gemini_web2api.server.generate_stream")
+    def test_chat_stream_omits_usage_by_default(self, generate_stream):
+        generate_stream.return_value = iter(["hel", "lo"])
+
+        status, _, body = self.post_json(
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+        )
+
+        self.assertEqual(status, 200)
+        chunks = [
+            json.loads(line[len("data: "):])
+            for line in body.splitlines()
+            if line.startswith("data: {")
+        ]
+        for chunk in chunks:
+            self.assertNotIn("usage", chunk)
+
+    @mock.patch("gemini_web2api.server.generate_stream")
+    def test_chat_stream_null_stream_options_does_not_crash(self, generate_stream):
+        generate_stream.return_value = iter(["hel", "lo"])
+
+        status, _, body = self.post_json(
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+                "stream_options": None,
+            },
+        )
+
+        self.assertEqual(status, 200)
+        for line in body.splitlines():
+            if line.startswith("data: {"):
+                self.assertNotIn("usage", json.loads(line[len("data: "):]))
+
+    @mock.patch("gemini_web2api.server.parse_tool_calls")
+    @mock.patch("gemini_web2api.server.generate", return_value="tool output")
+    def test_chat_tool_call_stream_includes_usage_when_requested(
+        self, _generate, parse_tool_calls
+    ):
+        parse_tool_calls.return_value = (
+            "",
+            [
+                {
+                    "id": "call_test",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city":"Shanghai"}'},
+                }
+            ],
+        )
+
+        status, _, body = self.post_json(
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "weather"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get weather",
+                            "parameters": {"type": "object"},
+                        },
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual(status, 200)
+        chunks = [
+            json.loads(line[len("data: "):])
+            for line in body.splitlines()
+            if line.startswith("data: {")
+        ]
+        usage_chunk = chunks[-1]
+        self.assertEqual(usage_chunk["choices"], [])
+        self.assertIn("usage", usage_chunk)
+        self.assertGreater(usage_chunk["usage"]["total_tokens"], 0)
+
     @mock.patch("gemini_web2api.server.generate", return_value="chunked ok")
     def test_chat_accepts_chunked_body(self, _generate):
         status, _, body = self.post_chunked_json(

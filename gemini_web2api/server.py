@@ -192,6 +192,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         stream = req.get("stream", False)
+        include_usage = bool((req.get("stream_options") or {}).get("include_usage"))
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         try:
             file_refs = _upload_images(images)
@@ -215,7 +216,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 }
                 self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
                 self.wfile.flush()
+                full_text = ""
                 for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                    full_text += delta
                     chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                              "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
                     self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
@@ -223,6 +226,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                        "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
                 self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+                if include_usage:
+                    usage_chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                                   "model": model_name, "choices": [],
+                                   "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(full_text)//4,
+                                             "total_tokens": (len(prompt)+len(full_text))//4}}
+                    self.wfile.write(f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
@@ -250,6 +259,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
             chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                      "model": model_name, "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
             self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+            if include_usage:
+                usage_chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                               "model": model_name, "choices": [],
+                               "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
+                                         "total_tokens": (len(prompt)+len(text or ""))//4}}
+                self.wfile.write(f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         else:
