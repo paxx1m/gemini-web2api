@@ -85,7 +85,16 @@ def _account_prefix() -> str:
     return f"/u/{auth_user}"
 
 
+_header_cache = {"key": None, "headers": None}
+
+
 def _build_headers() -> dict:
+    """Build request headers, caching the static parts (cookie, auth) for ~50s."""
+    cookie_str, sapisid = load_cookie()
+    cache_key = (cookie_str, sapisid, int(time.time()) // 50)
+    if _header_cache["key"] == cache_key and _header_cache["headers"]:
+        return dict(_header_cache["headers"])
+
     account_prefix = _account_prefix()
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -96,12 +105,13 @@ def _build_headers() -> dict:
     }
     if account_prefix:
         headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
-    cookie_str, sapisid = load_cookie()
     if cookie_str:
         headers["Cookie"] = cookie_str
     if sapisid:
         headers["Authorization"] = make_sapisidhash(sapisid)
-    return headers
+    _header_cache["key"] = cache_key
+    _header_cache["headers"] = headers
+    return dict(headers)
 
 
 def _apply_chat_persistence_flags(inner: list) -> None:
@@ -157,12 +167,16 @@ def _get_url() -> str:
     )
 
 
+_CLEAN_RE_CODE_BLOCK = re.compile(
+    r'```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?```\n?',
+    re.DOTALL
+)
+_CLEAN_RE_CARD_CONTENT = re.compile(r'http://googleusercontent\.com/card_content/\d+\n?')
+
+
 def clean_text(text: str, strip: bool = True) -> str:
-    text = re.sub(
-        r'```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\n.*?```\n?',
-        '', text, flags=re.DOTALL
-    )
-    text = re.sub(r'http://googleusercontent\.com/card_content/\d+\n?', '', text)
+    text = _CLEAN_RE_CODE_BLOCK.sub('', text)
+    text = _CLEAN_RE_CARD_CONTENT.sub('', text)
     return text.strip() if strip else text
 
 
@@ -189,9 +203,12 @@ def _extract_texts_from_line(line: str) -> list:
         return []
 
 
+_BARD_ERR_RE = re.compile(r'BardErrorInfo\s*\[(\d+)\]')
+
+
 def extract_response_text(raw: str) -> str:
     """Parse full response to get final text."""
-    bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
+    bard_err = _BARD_ERR_RE.search(raw)
     if bard_err:
         raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
     last_text = ""
@@ -210,15 +227,18 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
     ctx = _get_ssl_ctx()
     proxy = CONFIG.get("proxy")
 
+    opener = None
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+            urllib.request.HTTPSHandler(context=ctx)
+        )
+
     last_err = None
     for attempt in range(CONFIG["retry_attempts"]):
         try:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            if proxy:
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                    urllib.request.HTTPSHandler(context=ctx)
-                )
+            if opener:
                 resp = opener.open(req, timeout=CONFIG["request_timeout_sec"])
             else:
                 resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
@@ -255,7 +275,7 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
                 for chunk in resp.iter_text():
                     buf += chunk
                     if "BardErrorInfo" in buf:
-                        bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', buf)
+                        bard_err = _BARD_ERR_RE.search(buf)
                         if bard_err:
                             raise RuntimeError(
                                 f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]"
