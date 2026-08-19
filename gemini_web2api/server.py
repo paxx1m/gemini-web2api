@@ -368,9 +368,10 @@ class GeminiHandler(BaseHTTPRequestHandler):
         rid = f"resp_{uuid.uuid4().hex[:16]}"
         mid = f"msg_{uuid.uuid4().hex[:12]}"
         stream = bool(req.get("stream"))
+        created_at = int(time.time())
 
         def _base_response():
-            return {"id": rid, "object": "response", "created_at": int(time.time()),
+            return {"id": rid, "object": "response", "created_at": created_at,
                     "model": model_name}
 
         # ── True streaming path: no tools, stream requested ──
@@ -479,7 +480,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 "usage": _usage_responses(prompt, text or "")})
             sse.flush()
         else:
-            self.send_json({"id": rid, "object": "response", "created_at": int(time.time()),
+            self.send_json({"id": rid, "object": "response", "created_at": created_at,
                             "status": "completed", "model": model_name, "output": output,
                             "usage": _usage_responses(prompt, text or "")})
 
