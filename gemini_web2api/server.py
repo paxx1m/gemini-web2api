@@ -340,6 +340,90 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         try:
             file_refs = _upload_images(images)
+        except RuntimeError as e:
+            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            return
+
+        rid = f"resp_{uuid.uuid4().hex[:16]}"
+        mid = f"msg_{uuid.uuid4().hex[:12]}"
+        stream = bool(req.get("stream"))
+
+        # ── True streaming path: no tools, stream requested ──
+        # Tool calls require the full response text to parse, so they fall
+        # through to the non-streaming generate() path below.
+        if stream and (not tools or tool_choice == "none"):
+            try:
+                self._start_sse()
+                sequence_number = 0
+
+                def emit(event_type, **fields):
+                    nonlocal sequence_number
+                    sequence_number += 1
+                    event = {
+                        "type": event_type,
+                        "sequence_number": sequence_number,
+                        **fields,
+                    }
+                    self.wfile.write(
+                        f"event: {event_type}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+                    )
+
+                base_response = {
+                    "id": rid,
+                    "object": "response",
+                    "created_at": int(time.time()),
+                    "model": model_name,
+                }
+                emit("response.created", response={**base_response, "status": "in_progress",
+                     "output": [], "usage": None})
+                emit("response.in_progress", response={**base_response, "status": "in_progress",
+                     "output": [], "usage": None})
+
+                output_index = 0
+                emit("response.output_item.added", output_index=output_index, item={
+                    "type": "message", "id": mid, "role": "assistant",
+                    "status": "in_progress", "content": [],
+                })
+                emit("response.content_part.added", item_id=mid,
+                     output_index=output_index, content_index=0,
+                     part={"type": "output_text", "text": "", "annotations": []})
+
+                full_text = ""
+                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                    if not delta:
+                        continue
+                    full_text += delta
+                    emit("response.output_text.delta", item_id=mid,
+                         output_index=output_index, content_index=0, delta=delta)
+                    self.wfile.flush()
+
+                emit("response.output_text.done", item_id=mid,
+                     output_index=output_index, content_index=0, text=full_text)
+                done_part = {"type": "output_text", "text": full_text, "annotations": []}
+                emit("response.content_part.done", item_id=mid,
+                     output_index=output_index, content_index=0, part=done_part)
+                done_item = {"type": "message", "id": mid, "role": "assistant",
+                              "status": "completed", "content": [done_part]}
+                emit("response.output_item.done", output_index=output_index, item=done_item)
+
+                usage = {
+                    "input_tokens": len(prompt) // 4,
+                    "output_tokens": len(full_text) // 4,
+                    "total_tokens": (len(prompt) + len(full_text)) // 4,
+                }
+                emit("response.completed", response={
+                    **base_response, "status": "completed",
+                    "output": [done_item], "usage": usage,
+                })
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                log(f"Responses stream error: {e}")
+            return
+
+        # ── Non-streaming / tool-call path ──
+        try:
             text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         except Exception as e:
             self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
@@ -349,8 +433,6 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if tools and text and tool_choice != "none":
             text, tool_calls = parse_tool_calls(text)
 
-        rid = f"resp_{uuid.uuid4().hex[:16]}"
-        mid = f"msg_{uuid.uuid4().hex[:12]}"
         output = []
         if tool_calls:
             for tc in tool_calls:
@@ -360,7 +442,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             output.append({"type": "message", "id": mid, "role": "assistant", "status": "completed",
                            "content": [{"type": "output_text", "text": text or "", "annotations": []}]})
 
-        if req.get("stream"):
+        if stream:
             self._start_sse()
             sequence_number = 0
 
@@ -373,7 +455,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     **fields,
                 }
                 self.wfile.write(
-                    f"event: {event_type}\ndata: {json.dumps(event)}\n\n".encode()
+                    f"event: {event_type}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
                 )
 
             usage = {

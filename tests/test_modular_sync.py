@@ -465,8 +465,8 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "text/event-stream")
         self.assertIn('"text": "streamed"', body)
 
-    @mock.patch("gemini_web2api.server.generate", return_value="hello")
-    def test_responses_text_stream_has_complete_event_sequence(self, _generate):
+    @mock.patch("gemini_web2api.server.generate_stream", return_value=iter(["hel", "lo"]))
+    def test_responses_text_stream_has_complete_event_sequence(self, _generate_stream):
         status, headers, body = self.post_json(
             "/v1/responses",
             {
@@ -487,6 +487,7 @@ class StreamingEndpointTests(unittest.TestCase):
                 "response.output_item.added",
                 "response.content_part.added",
                 "response.output_text.delta",
+                "response.output_text.delta",
                 "response.output_text.done",
                 "response.content_part.done",
                 "response.output_item.done",
@@ -497,7 +498,8 @@ class StreamingEndpointTests(unittest.TestCase):
             [event["sequence_number"] for _, event in events],
             list(range(1, len(events) + 1)),
         )
-        self.assertEqual(events[4][1]["delta"], "hello")
+        self.assertEqual(events[4][1]["delta"], "hel")
+        self.assertEqual(events[5][1]["delta"], "lo")
         self.assertEqual(events[-1][1]["response"]["status"], "completed")
         self.assertEqual(events[-1][1]["response"]["output"][0]["content"][0]["text"], "hello")
 
