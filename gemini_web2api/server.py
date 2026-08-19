@@ -14,10 +14,47 @@ from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
 
 
-def _usage(prompt: str, text: str) -> dict:
+def _usage_openai(prompt: str, text: str) -> dict:
     p = len(prompt) // 4
     c = len(text or "") // 4
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
+
+
+def _usage_responses(prompt: str, text: str) -> dict:
+    p = len(prompt) // 4
+    c = len(text or "") // 4
+    return {"input_tokens": p, "output_tokens": c, "total_tokens": p + c}
+
+
+def _usage_google(prompt: str, text: str) -> dict:
+    p = len(prompt) // 4
+    c = len(text or "") // 4
+    return {"promptTokenCount": p, "candidatesTokenCount": c, "totalTokenCount": p + c}
+
+
+class SSEWriter:
+    """Helper for writing SSE events with auto-incrementing sequence numbers."""
+
+    def __init__(self, wfile):
+        self.wfile = wfile
+        self.seq = 0
+
+    def write_data(self, obj: dict):
+        self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode())
+
+    def write_event(self, event_type: str, **fields):
+        self.seq += 1
+        event = {"type": event_type, "sequence_number": self.seq, **fields}
+        self.wfile.write(
+            f"event: {event_type}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+        )
+
+    def write_done(self):
+        self.wfile.write(b'data: [DONE]\n\n')
+
+    def flush(self):
+        self.wfile.flush()
+
 
 
 def _upload_images(images: list) -> list:
@@ -200,40 +237,28 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
             return
 
+        def _chunk(delta, finish_reason=None):
+            return {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
+
         if stream and (not tools or tool_choice == "none"):
             try:
                 self._start_sse()
-                first_chunk = {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"role": "assistant"},
-                        "finish_reason": None,
-                    }],
-                }
-                self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
-                self.wfile.flush()
+                sse = SSEWriter(self.wfile)
+                sse.write_data(_chunk({"role": "assistant"}))
                 full_text = ""
                 for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
                     full_text += delta
-                    chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                             "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
-                    self.wfile.flush()
-                end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                       "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
-                self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+                    sse.write_data(_chunk({"content": delta}))
+                    sse.flush()
+                sse.write_data(_chunk({}, finish_reason="stop"))
                 if include_usage:
-                    usage_chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                                   "model": model_name, "choices": [],
-                                   "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(full_text)//4,
-                                             "total_tokens": (len(prompt)+len(full_text))//4}}
-                    self.wfile.write(f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n".encode())
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                    sse.write_data({"id": cid, "object": "chat.completion.chunk",
+                                    "created": int(time.time()), "model": model_name,
+                                    "choices": [], "usage": _usage_openai(prompt, full_text)})
+                sse.write_done()
+                sse.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -256,24 +281,20 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         if stream:
             self._start_sse()
-            chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                     "model": model_name, "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
-            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+            sse = SSEWriter(self.wfile)
+            sse.write_data(_chunk(msg, finish_reason=finish))
             if include_usage:
-                usage_chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                               "model": model_name, "choices": [],
-                               "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
-                                         "total_tokens": (len(prompt)+len(text or ""))//4}}
-                self.wfile.write(f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n".encode())
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+                sse.write_data({"id": cid, "object": "chat.completion.chunk",
+                                "created": int(time.time()), "model": model_name,
+                                "choices": [], "usage": _usage_openai(prompt, text or "")})
+            sse.write_done()
+            sse.flush()
         else:
             self.send_json({
                 "id": cid, "object": "chat.completion", "created": int(time.time()),
                 "model": model_name,
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
-                          "total_tokens": (len(prompt)+len(text or ""))//4},
+                "usage": _usage_openai(prompt, text or ""),
             })
 
     # ─── /v1/responses (Codex CLI) ───────────────────────────────────────────
@@ -348,43 +369,30 @@ class GeminiHandler(BaseHTTPRequestHandler):
         mid = f"msg_{uuid.uuid4().hex[:12]}"
         stream = bool(req.get("stream"))
 
+        def _base_response():
+            return {"id": rid, "object": "response", "created_at": int(time.time()),
+                    "model": model_name}
+
         # ── True streaming path: no tools, stream requested ──
         # Tool calls require the full response text to parse, so they fall
         # through to the non-streaming generate() path below.
         if stream and (not tools or tool_choice == "none"):
             try:
                 self._start_sse()
-                sequence_number = 0
-
-                def emit(event_type, **fields):
-                    nonlocal sequence_number
-                    sequence_number += 1
-                    event = {
-                        "type": event_type,
-                        "sequence_number": sequence_number,
-                        **fields,
-                    }
-                    self.wfile.write(
-                        f"event: {event_type}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
-                    )
-
-                base_response = {
-                    "id": rid,
-                    "object": "response",
-                    "created_at": int(time.time()),
-                    "model": model_name,
-                }
-                emit("response.created", response={**base_response, "status": "in_progress",
-                     "output": [], "usage": None})
-                emit("response.in_progress", response={**base_response, "status": "in_progress",
-                     "output": [], "usage": None})
+                sse = SSEWriter(self.wfile)
+                sse.write_event("response.created", response={
+                    **_base_response(), "status": "in_progress",
+                    "output": [], "usage": None})
+                sse.write_event("response.in_progress", response={
+                    **_base_response(), "status": "in_progress",
+                    "output": [], "usage": None})
 
                 output_index = 0
-                emit("response.output_item.added", output_index=output_index, item={
+                sse.write_event("response.output_item.added", output_index=output_index, item={
                     "type": "message", "id": mid, "role": "assistant",
                     "status": "in_progress", "content": [],
                 })
-                emit("response.content_part.added", item_id=mid,
+                sse.write_event("response.content_part.added", item_id=mid,
                      output_index=output_index, content_index=0,
                      part={"type": "output_text", "text": "", "annotations": []})
 
@@ -393,29 +401,23 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     if not delta:
                         continue
                     full_text += delta
-                    emit("response.output_text.delta", item_id=mid,
+                    sse.write_event("response.output_text.delta", item_id=mid,
                          output_index=output_index, content_index=0, delta=delta)
-                    self.wfile.flush()
+                    sse.flush()
 
-                emit("response.output_text.done", item_id=mid,
+                sse.write_event("response.output_text.done", item_id=mid,
                      output_index=output_index, content_index=0, text=full_text)
                 done_part = {"type": "output_text", "text": full_text, "annotations": []}
-                emit("response.content_part.done", item_id=mid,
+                sse.write_event("response.content_part.done", item_id=mid,
                      output_index=output_index, content_index=0, part=done_part)
                 done_item = {"type": "message", "id": mid, "role": "assistant",
                               "status": "completed", "content": [done_part]}
-                emit("response.output_item.done", output_index=output_index, item=done_item)
-
-                usage = {
-                    "input_tokens": len(prompt) // 4,
-                    "output_tokens": len(full_text) // 4,
-                    "total_tokens": (len(prompt) + len(full_text)) // 4,
-                }
-                emit("response.completed", response={
-                    **base_response, "status": "completed",
-                    "output": [done_item], "usage": usage,
+                sse.write_event("response.output_item.done", output_index=output_index, item=done_item)
+                sse.write_event("response.completed", response={
+                    **_base_response(), "status": "completed",
+                    "output": [done_item], "usage": _usage_responses(prompt, full_text),
                 })
-                self.wfile.flush()
+                sse.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -444,143 +446,42 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         if stream:
             self._start_sse()
-            sequence_number = 0
-
-            def emit(event_type, **fields):
-                nonlocal sequence_number
-                sequence_number += 1
-                event = {
-                    "type": event_type,
-                    "sequence_number": sequence_number,
-                    **fields,
-                }
-                self.wfile.write(
-                    f"event: {event_type}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
-                )
-
-            usage = {
-                "input_tokens": len(prompt) // 4,
-                "output_tokens": len(text or "") // 4,
-                "total_tokens": (len(prompt) + len(text or "")) // 4,
-            }
-            base_response = {
-                "id": rid,
-                "object": "response",
-                "created_at": int(time.time()),
-                "model": model_name,
-            }
-            emit(
-                "response.created",
-                response={
-                    **base_response,
-                    "status": "in_progress",
-                    "output": [],
-                    "usage": None,
-                },
-            )
-            emit(
-                "response.in_progress",
-                response={
-                    **base_response,
-                    "status": "in_progress",
-                    "output": [],
-                    "usage": None,
-                },
-            )
+            sse = SSEWriter(self.wfile)
+            sse.write_event("response.created", response={
+                **_base_response(), "status": "in_progress", "output": [], "usage": None})
+            sse.write_event("response.in_progress", response={
+                **_base_response(), "status": "in_progress", "output": [], "usage": None})
             for output_index, item in enumerate(output):
                 if item["type"] == "function_call":
-                    pending_item = {
-                        "type": "function_call",
-                        "id": item["id"],
-                        "call_id": item["call_id"],
-                        "name": item["name"],
-                        "arguments": "",
-                        "status": "in_progress",
-                    }
-                    emit(
-                        "response.output_item.added",
-                        output_index=output_index,
-                        item=pending_item,
-                    )
-                    emit(
-                        "response.function_call_arguments.delta",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        delta=item["arguments"],
-                    )
-                    emit(
-                        "response.function_call_arguments.done",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        arguments=item["arguments"],
-                    )
-                    emit(
-                        "response.output_item.done",
-                        output_index=output_index,
-                        item=item,
-                    )
+                    sse.write_event("response.output_item.added", output_index=output_index, item={
+                        "type": "function_call", "id": item["id"], "call_id": item["call_id"],
+                        "name": item["name"], "arguments": "", "status": "in_progress"})
+                    sse.write_event("response.function_call_arguments.delta",
+                        item_id=item["id"], output_index=output_index, delta=item["arguments"])
+                    sse.write_event("response.function_call_arguments.done",
+                        item_id=item["id"], output_index=output_index, arguments=item["arguments"])
+                    sse.write_event("response.output_item.done", output_index=output_index, item=item)
                 elif item["type"] == "message":
-                    pending_item = {
-                        "type": "message",
-                        "id": item["id"],
-                        "role": "assistant",
-                        "status": "in_progress",
-                        "content": [],
-                    }
-                    emit(
-                        "response.output_item.added",
-                        output_index=output_index,
-                        item=pending_item,
-                    )
+                    sse.write_event("response.output_item.added", output_index=output_index, item={
+                        "type": "message", "id": item["id"], "role": "assistant",
+                        "status": "in_progress", "content": []})
                     for content_index, content_part in enumerate(item["content"]):
-                        event_fields = {
-                            "item_id": item["id"],
-                            "output_index": output_index,
-                            "content_index": content_index,
-                        }
-                        emit(
-                            "response.content_part.added",
-                            **event_fields,
-                            part={
-                                "type": "output_text",
-                                "text": "",
-                                "annotations": [],
-                            },
-                        )
-                        emit(
-                            "response.output_text.delta",
-                            **event_fields,
-                            delta=content_part["text"],
-                        )
-                        emit(
-                            "response.output_text.done",
-                            **event_fields,
-                            text=content_part["text"],
-                        )
-                        emit(
-                            "response.content_part.done",
-                            **event_fields,
-                            part=content_part,
-                        )
-                    emit(
-                        "response.output_item.done",
-                        output_index=output_index,
-                        item=item,
-                    )
-            emit(
-                "response.completed",
-                response={
-                    **base_response,
-                    "status": "completed",
-                    "output": output,
-                    "usage": usage,
-                },
-            )
-            self.wfile.flush()
+                        ef = {"item_id": item["id"], "output_index": output_index,
+                              "content_index": content_index}
+                        sse.write_event("response.content_part.added", **ef,
+                            part={"type": "output_text", "text": "", "annotations": []})
+                        sse.write_event("response.output_text.delta", **ef, delta=content_part["text"])
+                        sse.write_event("response.output_text.done", **ef, text=content_part["text"])
+                        sse.write_event("response.content_part.done", **ef, part=content_part)
+                    sse.write_event("response.output_item.done", output_index=output_index, item=item)
+            sse.write_event("response.completed", response={
+                **_base_response(), "status": "completed", "output": output,
+                "usage": _usage_responses(prompt, text or "")})
+            sse.flush()
         else:
-            self.send_json({"id": rid, "object": "response", "created_at": int(time.time()), "status": "completed",
-                            "model": model_name, "output": output,
-                            "usage": {"input_tokens": len(prompt)//4, "output_tokens": len(text or "")//4, "total_tokens": (len(prompt)+len(text or ""))//4}})
+            self.send_json({"id": rid, "object": "response", "created_at": int(time.time()),
+                            "status": "completed", "model": model_name, "output": output,
+                            "usage": _usage_responses(prompt, text or "")})
 
     # ─── /v1beta/models (Google Gemini CLI) ──────────────────────────────────
 
@@ -614,28 +515,23 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if stream and not has_tools:
             try:
                 self._start_sse()
+                sse = SSEWriter(self.wfile)
                 full_text = ""
                 for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
                     if not delta:
                         continue
                     full_text += delta
-                    chunk_obj = {
+                    sse.write_data({
                         "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
                         "modelVersion": model_name,
-                    }
-                    self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
-                    self.wfile.flush()
-                final_chunk = {
+                    })
+                    sse.flush()
+                sse.write_data({
                     "candidates": [{"finishReason": "STOP", "index": 0}],
-                    "usageMetadata": {
-                        "promptTokenCount": len(prompt) // 4,
-                        "candidatesTokenCount": len(full_text) // 4,
-                        "totalTokenCount": (len(prompt) + len(full_text)) // 4,
-                    },
+                    "usageMetadata": _usage_google(prompt, full_text),
                     "modelVersion": model_name,
-                }
-                self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
-                self.wfile.flush()
+                })
+                sse.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -669,11 +565,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             "finishReason": "STOP",
             "index": 0,
         }
-        usage = {
-            "promptTokenCount": len(prompt) // 4,
-            "candidatesTokenCount": len(text or "") // 4,
-            "totalTokenCount": (len(prompt) + len(text or "")) // 4,
-        }
+        usage = _usage_google(prompt, text or "")
         response_obj = {
             "candidates": [candidate],
             "usageMetadata": usage,
@@ -682,8 +574,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         if stream:
             self._start_sse()
-            self.wfile.write(f"data: {json.dumps(response_obj, ensure_ascii=False)}\n\n".encode())
-            self.wfile.flush()
+            sse = SSEWriter(self.wfile)
+            sse.write_data(response_obj)
+            sse.flush()
         else:
             self.send_json(response_obj)
 
